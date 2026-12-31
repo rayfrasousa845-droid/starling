@@ -1,0 +1,205 @@
+--- a/crates/sunrise-client-gameplay/src/game/interface/options.rs
++++ b/crates/sunrise-client-gameplay/src/game/interface/options.rs
+@@ -938,11 +938,16 @@
+                 s.sunrise.upscaling.ratio(),
+                 s.sunrise.upscaling_sharpness as f32 / 100.0,
+             );
+-            // Starling: never on Android, where turning it on crashed phones (promised 23/11).
+-            r.set_frame_generation(
+-                !cfg!(target_os = "android")
+-                    && s.sunrise.frame_generation != sunrise_client::graphics::FrameGeneration::Off,
++            let frame_gen =
++                s.sunrise.frame_generation != sunrise_client::graphics::FrameGeneration::Off;
++            // Starling: on a phone, only where the GPU can run it, and not after a crash.
++            #[cfg(target_os = "android")]
++            r.set_frame_generation_on_phone(
++                frame_gen,
++                &Self::options_path().with_file_name("starling-frame-gen-pending"),
+             );
++            #[cfg(not(target_os = "android"))]
++            r.set_frame_generation(frame_gen);
+             r.set_hdr_lighting(s.sunrise.hdr_lighting);
+             // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
+             // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
+--- /dev/null
++++ b/crates/sunrise-client-render/src/gfx/frame_gen/starling.rs
+@@ -0,0 +1,106 @@
++//! Starling: frame generation on phones. It was off on Android after crashes; it now turns on
++//! only on Vulkan, after the GPU has built every one of its pipelines without an error, and a
++//! marker file keeps it off after a run that died before it proved itself.
++
++use std::path::{Path, PathBuf};
++
++use super::{FrameGen, interpolation, motion, optical_flow};
++
++/// Made frames after which this phone counts as able to run it.
++const PROVEN_AFTER: u32 = 120;
++
++/// The marker is on disk from the first frame frame generation draws until `PROVEN_AFTER`
++/// made frames, or until the game goes to the background.
++#[derive(Default)]
++pub(super) struct Guard {
++    marker: Option<PathBuf>,
++    armed: bool,
++    made: u32,
++}
++
++impl Guard {
++    pub(super) fn arm(&mut self) {
++        if !self.armed
++            && self.made < PROVEN_AFTER
++            && let Some(marker) = &self.marker
++        {
++            self.armed = std::fs::write(marker, "frame generation was starting\n").is_ok();
++        }
++    }
++
++    pub(super) fn made_frame(&mut self) {
++        self.made = self.made.saturating_add(1);
++        if self.made >= PROVEN_AFTER {
++            self.disarm();
++        }
++    }
++
++    fn disarm(&mut self) {
++        if self.armed
++            && let Some(marker) = &self.marker
++        {
++            let _ = std::fs::remove_file(marker);
++            self.armed = false;
++        }
++    }
++}
++
++impl FrameGen {
++    /// The game is leaving the screen without having crashed.
++    pub(in crate::gfx) fn left_cleanly(&mut self) {
++        self.guard.disarm();
++    }
++}
++
++impl crate::gfx::Renderer {
++    /// `set_frame_generation` for a phone. `marker`: the crash guard's file. Turning the
++    /// setting off removes it, so Off then On tries again.
++    pub fn set_frame_generation_on_phone(&mut self, on: bool, marker: &Path) {
++        if !on {
++            let _ = std::fs::remove_file(marker);
++            self.frame_gen.guard = Guard::default();
++            self.set_frame_generation(false);
++            return;
++        }
++        if self.frame_gen.on {
++            return;
++        }
++        if marker.exists() {
++            log::warn!(
++                "Starling: frame generation stays off, the game died while starting it last time"
++            );
++            return;
++        }
++        // OpenGL ES has no storage images of the two-channel 32-bit formats it needs.
++        if self.info.backend != wgpu::Backend::Vulkan {
++            log::warn!("Starling: frame generation needs Vulkan");
++            return;
++        }
++        if let Some(error) = self.frame_generation_error() {
++            log::warn!("Starling: this GPU can't run frame generation: {error}");
++            return;
++        }
++        self.frame_gen.guard.marker = Some(marker.to_owned());
++        self.set_frame_generation(true);
++    }
++
++    /// Builds frame generation's textures and pipelines once, to see whether the GPU takes
++    /// them: an error outside a scope closes the game.
++    fn frame_generation_error(&self) -> Option<wgpu::Error> {
++        let device = &self.device;
++        let size = [self.config.width, self.config.height];
++        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
++        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
++        let trial = (
++            optical_flow::OpticalFlow::new(device, size),
++            interpolation::Interpolation::new(device, size),
++            motion::ObjectMotion::new(device, Some(self.entity_atlas.clone()), false),
++        );
++        let internal = pollster::block_on(internal.pop());
++        let validation = pollster::block_on(validation.pop());
++        let memory = pollster::block_on(memory.pop());
++        drop(trial);
++        internal.or(validation).or(memory)
++    }
++}
+--- a/crates/sunrise-client-render/src/gfx/frame_gen.rs
++++ b/crates/sunrise-client-render/src/gfx/frame_gen.rs
+@@ -17,6 +17,7 @@
+ mod interpolation;
+ pub(in crate::gfx) mod motion;
+ mod optical_flow;
++mod starling;
+ 
+ use glam::{DMat4, DVec3, Mat4};
+ use std::{
+@@ -52,6 +53,8 @@
+ 
+ pub struct FrameGen {
+     pub on: bool,
++    /// Starling: the phone's crash guard.
++    guard: starling::Guard,
+     /// The present thread failed to show a frame (or died): until the renderer has
+     /// acquired a frame itself, the normal path runs and handles the surface.
+     pub paused: bool,
+@@ -117,6 +120,7 @@
+     pub fn new() -> Self {
+         Self {
+             on: false,
++            guard: Default::default(),
+             paused: false,
+             refused: false,
+             gpu: None,
+@@ -242,6 +246,7 @@
+             let generated = self.offscreen_generated.clone().expect("made above");
+             return Some((real, generated));
+         };
++        self.guard.arm();
+         if self.presenter.as_ref().is_some_and(|p| p.config != *config) {
+             self.presenter = None;
+         }
+@@ -410,6 +415,9 @@
+         }
+         self.last = Some(now);
+         self.real += 1;
++        if made {
++            self.guard.made_frame();
++        }
+         self.made += u32::from(made && !generated_only());
+         if now - self.shown_since >= Duration::from_millis(500) {
+             self.made_share = Some(self.made as f32 / self.real as f32);
+--- a/crates/sunrise-client-render/src/gfx/surface_lifecycle/starling.rs
++++ b/crates/sunrise-client-render/src/gfx/surface_lifecycle/starling.rs
+@@ -15,6 +15,7 @@
+     /// thread ("Cannot get non-existent resource SurfaceId"), and the game closed on its way to the
+     /// background (a Mali-G57 on Preview 6, 30/11).
+     pub fn suspend(&mut self) {
++        self.frame_gen.left_cleanly();
+         self.frame_gen.stop();
+         self.queue.wait();
+         self.surface = None;
+--- a/crates/sunrise-client-render/src/graphics_ui.rs
++++ b/crates/sunrise-client-render/src/graphics_ui.rs
+@@ -708,15 +708,6 @@
+             rows.retain(|r| !matches!(r.item, Item::Sunrise(H::ParallelTick)));
+         }
+     }
+-    // Starling: no frame generation on Android, where players turned it on and crashed (promised
+-    // 23/11); the game keeps it off there whatever the settings say (options.rs).
+-    if cfg!(target_os = "android") {
+-        for (_, groups) in &mut pages {
+-            for (_, rows) in groups {
+-                rows.retain(|r| !matches!(r.item, Item::Sunrise(H::FrameGeneration)));
+-            }
+-        }
+-    }
+     // Starling finds the fastest way of drawing on the phone it runs on (game/starling/perf_lab.rs).
+     if cfg!(target_os = "android")
+         && let Some((_, groups)) = pages.iter_mut().find(|(p, _)| *p == Page::Performance)
