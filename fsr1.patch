@@ -1,0 +1,341 @@
+--- /dev/null
++++ b/crates/sunrise-client-render/src/gfx/world_post/fsr1.rs
+@@ -0,0 +1,223 @@
++//! Starling: FSR 1 (EASU then RCAS, after AMD's MIT-licensed ffx_fsr1.h) for the Upscaling
++//! modes while TAA is off.
++
++use super::Post;
++
++const SHADER: &str = r#"
++@group(0) @binding(0) var src: texture_2d<f32>;
++
++struct Out {
++    @builtin(position) position: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++}
++
++@vertex
++fn vs(@builtin(vertex_index) i: u32) -> Out {
++    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    return Out(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
++}
++
++fn px(p: vec2<i32>) -> vec3<f32> {
++    let last = vec2<i32>(textureDimensions(src)) - vec2<i32>(1);
++    return textureLoad(src, clamp(p, vec2<i32>(0), last), 0).rgb;
++}
++
++fn luma(c: vec3<f32>) -> f32 {
++    return c.g + 0.5 * (c.r + c.b);
++}
++
++// Direction (xy) and edge strength (z) around c: a above, b left, d right, e below.
++fn edge(a: f32, b: f32, c: f32, d: f32, e: f32) -> vec3<f32> {
++    let dx = d - b;
++    let dy = e - a;
++    let x = clamp(abs(dx) / max(max(abs(d - c), abs(c - b)), 0.00001), 0.0, 1.0);
++    let y = clamp(abs(dy) / max(max(abs(e - c), abs(c - a)), 0.00001), 0.0, 1.0);
++    return vec3<f32>(dx, dy, x * x + y * y);
++}
++
++@fragment
++fn fs_easu(v: Out) -> @location(0) vec4<f32> {
++    let pos = v.uv * vec2<f32>(textureDimensions(src)) - 0.5;
++    let origin = vec2<i32>(floor(pos));
++    let f_ = fract(pos);
++    var offs = array<vec2<i32>, 12>(
++        vec2<i32>(0, -1), vec2<i32>(1, -1),
++        vec2<i32>(-1, 0), vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(2, 0),
++        vec2<i32>(-1, 1), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(2, 1),
++        vec2<i32>(0, 2), vec2<i32>(1, 2),
++    );
++    var c: array<vec3<f32>, 12>;
++    var l: array<f32, 12>;
++    for (var i = 0; i < 12; i++) {
++        c[i] = px(origin + offs[i]);
++        l[i] = luma(c[i]);
++    }
++    let sum = edge(l[0], l[2], l[3], l[4], l[7]) * ((1.0 - f_.x) * (1.0 - f_.y))
++        + edge(l[1], l[3], l[4], l[5], l[8]) * (f_.x * (1.0 - f_.y))
++        + edge(l[3], l[6], l[7], l[8], l[10]) * ((1.0 - f_.x) * f_.y)
++        + edge(l[4], l[7], l[8], l[9], l[11]) * (f_.x * f_.y);
++    var dir = sum.xy;
++    let d2 = dot(dir, dir);
++    if d2 < 1.0 / 32768.0 {
++        dir = vec2<f32>(1.0, 0.0);
++    } else {
++        dir *= inverseSqrt(d2);
++    }
++    var amt = sum.z * 0.5;
++    amt *= amt;
++    let stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
++    let scale = vec2<f32>(1.0 + (stretch - 1.0) * amt, 1.0 - 0.5 * amt);
++    let lob = 0.5 + (0.25 - 0.04 - 0.5) * amt;
++    let clp = 1.0 / lob;
++    var color = vec3<f32>(0.0);
++    var weight = 0.0;
++    for (var i = 0; i < 12; i++) {
++        let o = vec2<f32>(offs[i]) - f_;
++        let r = vec2<f32>(o.x * dir.x + o.y * dir.y, o.y * dir.x - o.x * dir.y) * scale;
++        let q = min(dot(r, r), clp);
++        var wb = 0.4 * q - 1.0;
++        var wa = lob * q - 1.0;
++        wb = 25.0 / 16.0 * wb * wb - (25.0 / 16.0 - 1.0);
++        wa *= wa;
++        color += c[i] * (wb * wa);
++        weight += wb * wa;
++    }
++    let lo = min(min(c[3], c[4]), min(c[7], c[8]));
++    let hi = max(max(c[3], c[4]), max(c[7], c[8]));
++    return vec4<f32>(clamp(color / weight, lo, hi), 1.0);
++}
++
++override strength: f32 = 0.85;
++
++@fragment
++fn fs_rcas(v: Out) -> @location(0) vec4<f32> {
++    let p = vec2<i32>(v.position.xy);
++    let b = px(p + vec2<i32>(0, -1));
++    let d = px(p + vec2<i32>(-1, 0));
++    let e = px(p);
++    let f = px(p + vec2<i32>(1, 0));
++    let h = px(p + vec2<i32>(0, 1));
++    let lo = min(min(b, d), min(f, h));
++    let hi = max(max(b, d), max(f, h));
++    let hit_lo = lo / max(4.0 * hi, vec3<f32>(0.0001));
++    let hit_hi = (vec3<f32>(1.0) - hi) / min(4.0 * lo - 4.0, vec3<f32>(-0.0001));
++    let lobes = max(-hit_lo, hit_hi);
++    let lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * strength;
++    return vec4<f32>((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);
++}
++"#;
++
++pub(super) struct Fsr1 {
++    easu: wgpu::RenderPipeline,
++    rcas: wgpu::RenderPipeline,
++}
++
++/// EASU's output, which RCAS reads.
++pub(super) struct Middle {
++    size: [u32; 2],
++    view: wgpu::TextureView,
++    group: wgpu::BindGroup,
++}
++
++impl Fsr1 {
++    /// `None` where the GPU refuses a pipeline: the world then goes up as without FSR 1.
++    pub(super) fn new(
++        device: &wgpu::Device,
++        layout: &wgpu::PipelineLayout,
++        format: wgpu::TextureFormat,
++        sharpness: f32,
++    ) -> Option<Self> {
++        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
++        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("Starling FSR 1"),
++            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
++        });
++        let pipeline = |entry: &str, constants: &[(&str, f64)]| {
++            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                label: Some("Starling FSR 1"),
++                layout: Some(layout),
++                vertex: wgpu::VertexState {
++                    module: &module,
++                    entry_point: Some("vs"),
++                    compilation_options: Default::default(),
++                    buffers: &[],
++                },
++                primitive: Default::default(),
++                depth_stencil: None,
++                multisample: Default::default(),
++                fragment: Some(wgpu::FragmentState {
++                    module: &module,
++                    entry_point: Some(entry),
++                    compilation_options: wgpu::PipelineCompilationOptions {
++                        constants,
++                        ..Default::default()
++                    },
++                    targets: &[Some(format.into())],
++                }),
++                multiview_mask: None,
++                cache: None,
++            })
++        };
++        let easu = pipeline("fs_easu", &[]);
++        let rcas = pipeline("fs_rcas", &[("strength", f64::from(sharpness))]);
++        let internal = pollster::block_on(internal.pop());
++        let validation = pollster::block_on(validation.pop());
++        if let Some(error) = internal.or(validation) {
++            log::warn!("Starling: FSR 1 unavailable ({error})");
++            return None;
++        }
++        Some(Self { easu, rcas })
++    }
++}
++
++impl Post {
++    /// Keeps FSR 1's middle texture at the window's size while FSR 1 is on.
++    pub(super) fn prepare_fsr1(&mut self, device: &wgpu::Device, window: [u32; 2]) {
++        if !self.fsr1_on || self.fsr1.is_none() {
++            self.fsr1_middle = None;
++            return;
++        }
++        if self.fsr1_middle.as_ref().is_some_and(|m| m.size == window) {
++            return;
++        }
++        let view = device
++            .create_texture(&wgpu::TextureDescriptor {
++                label: Some("Starling FSR 1"),
++                size: wgpu::Extent3d {
++                    width: window[0],
++                    height: window[1],
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: self.format,
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++                    | wgpu::TextureUsages::TEXTURE_BINDING,
++                view_formats: &[],
++            })
++            .create_view(&Default::default());
++        let group = self.bind(device, &view);
++        self.fsr1_middle = Some(Middle {
++            size: window,
++            view,
++            group,
++        });
++    }
++
++    /// Draws the world `group` binds onto `screen` with FSR 1; `false` while it is off.
++    pub(super) fn draw_fsr1(
++        &self,
++        encoder: &mut wgpu::CommandEncoder,
++        screen: &wgpu::TextureView,
++        group: &wgpu::BindGroup,
++    ) -> bool {
++        let (Some(fsr), Some(middle)) = (&self.fsr1, &self.fsr1_middle) else {
++            return false;
++        };
++        self.draw_onto(encoder, &middle.view, group, &fsr.easu, None);
++        self.draw_onto(encoder, screen, &middle.group, &fsr.rcas, None);
++        true
++    }
++}
+--- a/crates/sunrise-client-render/src/gfx/world_post.rs
++++ b/crates/sunrise-client-render/src/gfx/world_post.rs
+@@ -143,7 +143,13 @@
+     }
+ }
+ 
++mod fsr1;
++
+ pub struct Post {
++    /// Starling: FSR 1 is asked for (a mode picked while TAA is off).
++    pub fsr1_on: bool,
++    fsr1: Option<fsr1::Fsr1>,
++    fsr1_middle: Option<fsr1::Middle>,
+     layout: wgpu::BindGroupLayout,
+     sampler: wgpu::Sampler,
+     copy: wgpu::RenderPipeline,
+@@ -343,6 +349,9 @@
+             ..Default::default()
+         });
+         Self {
++            fsr1_on: false,
++            fsr1: fsr1::Fsr1::new(device, &pipeline_layout, format, 0.85),
++            fsr1_middle: None,
+             shader: shader.clone(),
+             pipeline_layout: pipeline_layout.clone(),
+             copy: pipeline("fs_copy", &pipeline_layout, format),
+@@ -490,6 +499,7 @@
+         window: [u32; 2],
+         always: bool,
+     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
++        self.prepare_fsr1(device, window);
+         if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
+             self.target = None;
+             return None;
+@@ -649,6 +659,8 @@
+                 sharpness,
+             );
+             self.sharpness = sharpness;
++            self.fsr1 =
++                fsr1::Fsr1::new(device, &self.pipeline_layout, self.format, sharpness);
+         }
+     }
+ 
+@@ -684,6 +696,9 @@
+         mut timing: Option<&mut super::pack_timing::PassTiming>,
+     ) {
+         let Some(target) = &self.target else { return };
++        if !self.taa_on && self.draw_fsr1(encoder, screen, &target.group) {
++            return;
++        }
+         let Some(taa) = target.taa.as_ref().filter(|_| self.taa_previous.is_some()) else {
+             self.finish_with(encoder, screen, &target.group, timing.as_deref_mut());
+             return;
+@@ -720,7 +735,7 @@
+         } else {
+             self.sharp
+                 .as_ref()
+-                .filter(|_| self.scale < 1.0 && self.sharp_world)
++                .filter(|_| self.scale < 1.0 && self.sharp_world && !self.fsr1_on)
+                 .unwrap_or(&self.copy)
+         };
+         self.draw_onto(encoder, screen, group, pipeline, timing);
+--- a/crates/sunrise-client-render/src/gfx.rs
++++ b/crates/sunrise-client-render/src/gfx.rs
+@@ -775,8 +775,13 @@
+     ) {
+         self.world_post.set_sharpness(&self.device, sharpness);
+         let taa = taa && self.world_post.supports_taa();
++        // Starling: with TAA off, an Upscaling mode is FSR 1: the world is drawn that much
++        // smaller.
++        let fsr1 = !taa && upscale > 1.0;
++        let scale = if fsr1 { scale / upscale } else { scale };
++        self.world_post.fsr1_on = fsr1;
+         self.world_post.scale = scale.clamp(0.25, 2.0);
+-        self.world_post.antialias = antialias && !taa;
++        self.world_post.antialias = antialias && !taa && !fsr1;
+         self.world_post.taa = taa;
+         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
+     }
+--- a/crates/sunrise-client-render/src/graphics_ui.rs
++++ b/crates/sunrise-client-render/src/graphics_ui.rs
+@@ -1160,15 +1160,12 @@
+                 let i = if g.taa { 2 } else { usize::from(g.fxaa) };
+                 let i = (i + if back { 2 } else { 1 }) % 3;
+                 (g.fxaa, g.taa) = (i == 1, i == 2);
+-                if !g.taa {
+-                    g.upscaling = Upscaling::Native;
+-                }
+             }
+-            // Upscaling is TAA's: picking a ratio turns it on.
++            // Starling: TAA does the ratio while it is on, FSR 1 while it is off.
+             H::Upscaling => {
+                 g.upscaling = step(&Upscaling::ALL, g.upscaling, back);
+                 if g.upscaling != Upscaling::Native {
+-                    (g.fxaa, g.taa) = (false, true);
++                    g.fxaa = false;
+                 }
+             }
+             H::ScreenshotQuality => {
+@@ -1487,12 +1484,9 @@
+     }
+ }
+ 
+-/// Whether a setting is on the screen now: Upscaling only while TAA is, which does it.
+-fn shown(item: Item, s: &Settings) -> bool {
+-    match item {
+-        Item::Sunrise(H::Upscaling) => s.sunrise.taa,
+-        _ => true,
+-    }
++/// Whether a setting is on the screen now.
++fn shown(_item: Item, _s: &Settings) -> bool {
++    true
+ }
+ /// A control's label as its name and its value ("Render Distance" and "12 chunks").
+ fn parts(item: Item, s: &Settings, out: &EffectiveOutput) -> (String, Option<String>) {
