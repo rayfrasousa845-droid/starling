@@ -23,14 +23,18 @@
              // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
 --- /dev/null
 +++ b/crates/sunrise-client-render/src/gfx/frame_gen/starling.rs
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,288 @@
 +//! Starling: frame generation on phones. It was off on Android after crashes; it now turns on
 +//! only on Vulkan, after the GPU has built every one of its pipelines without an error, and a
 +//! marker file keeps it off after a run that died before it proved itself.
 +
 +use std::path::{Path, PathBuf};
 +
-+use super::{FrameGen, interpolation, motion, optical_flow};
++use super::FrameGen;
++use glam::Mat4;
++
++/// Phones don't run FSR's compute passes: enabling them closed the game.
++pub(super) const SIMPLE: bool = cfg!(target_os = "android");
 +
 +/// Made frames after which this phone counts as able to run it.
 +const PROVEN_AFTER: u32 = 120;
@@ -102,7 +106,11 @@
 +            log::warn!("Starling: frame generation needs Vulkan");
 +            return;
 +        }
-+        if let Some(error) = self.frame_generation_error() {
++        // A driver can close the game while building the pipeline: leave the marker for that.
++        let _ = std::fs::write(marker, "frame generation was being built\n");
++        let error = self.frame_generation_error();
++        let _ = std::fs::remove_file(marker);
++        if let Some(error) = error {
 +            log::warn!("Starling: this GPU can't run frame generation: {error}");
 +            return;
 +        }
@@ -110,24 +118,198 @@
 +        self.set_frame_generation(true);
 +    }
 +
-+    /// Builds frame generation's textures and pipelines once, to see whether the GPU takes
-+    /// them: an error outside a scope closes the game.
++    /// Builds the pass once: an error outside a scope closes the game.
 +    fn frame_generation_error(&self) -> Option<wgpu::Error> {
 +        let device = &self.device;
-+        let size = [self.config.width, self.config.height];
-+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 +        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
 +        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-+        let trial = (
-+            optical_flow::OpticalFlow::new(device, size),
-+            interpolation::Interpolation::new(device, size),
-+            motion::ObjectMotion::new(device, Some(self.entity_atlas.clone()), false),
-+        );
++        let world = texture(device, [4, 4], self.output.frame.format);
++        let trial = Simple::new(device, &world);
 +        let internal = pollster::block_on(internal.pop());
 +        let validation = pollster::block_on(validation.pop());
-+        let memory = pollster::block_on(memory.pop());
 +        drop(trial);
-+        internal.or(validation).or(memory)
++        internal.or(validation)
++    }
++}
++
++/// The phone's made frame: each pixel is followed halfway along the camera's movement (from
++/// the depth) in this frame and the last one, and the two are averaged.
++const SHADER: &str = r#"
++@group(0) @binding(0) var cur: texture_2d<f32>;
++@group(0) @binding(1) var old: texture_2d<f32>;
++@group(0) @binding(2) var depth: texture_2d<f32>;
++@group(0) @binding(3) var smp: sampler;
++@group(0) @binding(4) var<uniform> reproject: mat4x4<f32>;
++
++struct Out {
++    @builtin(position) position: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++}
++
++@vertex
++fn vs(@builtin(vertex_index) i: u32) -> Out {
++    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    return Out(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
++}
++
++@fragment
++fn fs(v: Out) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(depth));
++    let d = textureLoad(depth, vec2<i32>(min(v.uv * size, size - 1.0)), 0).r;
++    let p = reproject * vec4<f32>(v.uv.x * 2.0 - 1.0, 1.0 - v.uv.y * 2.0, d, 1.0);
++    var motion = vec2<f32>(0.0);
++    if p.w > 0.000001 {
++        motion = vec2<f32>(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5) - v.uv;
++    }
++    let a = textureSampleLevel(cur, smp, v.uv - motion * 0.5, 0.0);
++    let b = textureSampleLevel(old, smp, v.uv + motion * 0.5, 0.0);
++    return mix(a, b, 0.5);
++}
++"#;
++
++pub(super) struct Simple {
++    pipeline: wgpu::RenderPipeline,
++    sampler: wgpu::Sampler,
++    reproject: wgpu::Buffer,
++    world: wgpu::Texture,
++    history: wgpu::Texture,
++    output: wgpu::TextureView,
++}
++
++fn texture(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
++    device.create_texture(&wgpu::TextureDescriptor {
++        label: Some("Starling frame generation"),
++        size: wgpu::Extent3d {
++            width: size[0],
++            height: size[1],
++            depth_or_array_layers: 1,
++        },
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension: wgpu::TextureDimension::D2,
++        format,
++        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++            | wgpu::TextureUsages::TEXTURE_BINDING
++            | wgpu::TextureUsages::COPY_SRC
++            | wgpu::TextureUsages::COPY_DST,
++        view_formats: &[],
++    })
++}
++
++impl Simple {
++    pub(super) fn new(device: &wgpu::Device, world: &wgpu::Texture) -> Self {
++        let size = [world.width(), world.height()];
++        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("Starling frame generation"),
++            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
++        });
++        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some("Starling frame generation"),
++            layout: None,
++            vertex: wgpu::VertexState {
++                module: &module,
++                entry_point: Some("vs"),
++                compilation_options: Default::default(),
++                buffers: &[],
++            },
++            primitive: Default::default(),
++            depth_stencil: None,
++            multisample: Default::default(),
++            fragment: Some(wgpu::FragmentState {
++                module: &module,
++                entry_point: Some("fs"),
++                compilation_options: Default::default(),
++                targets: &[Some(world.format().into())],
++            }),
++            multiview_mask: None,
++            cache: None,
++        });
++        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
++            mag_filter: wgpu::FilterMode::Linear,
++            min_filter: wgpu::FilterMode::Linear,
++            ..Default::default()
++        });
++        let reproject = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("Starling frame generation camera"),
++            size: 64,
++            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        Self {
++            pipeline,
++            sampler,
++            reproject,
++            world: world.clone(),
++            history: texture(device, size, world.format()),
++            output: texture(device, size, world.format()).create_view(&Default::default()),
++        }
++    }
++
++    pub(super) fn output(&self) -> &wgpu::TextureView {
++        &self.output
++    }
++
++    /// Draws the made frame, then keeps this frame's world for the next one.
++    pub(super) fn draw(
++        &self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        encoder: &mut wgpu::CommandEncoder,
++        depth: &wgpu::TextureView,
++        reproject: Mat4,
++    ) {
++        queue.write_buffer(&self.reproject, 0, bytemuck::cast_slice(&reproject.to_cols_array()));
++        let now = self.world.create_view(&Default::default());
++        let before = self.history.create_view(&Default::default());
++        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("Starling frame generation"),
++            layout: &self.pipeline.get_bind_group_layout(0),
++            entries: &[
++                wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::TextureView(&now),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 1,
++                    resource: wgpu::BindingResource::TextureView(&before),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 2,
++                    resource: wgpu::BindingResource::TextureView(depth),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 3,
++                    resource: wgpu::BindingResource::Sampler(&self.sampler),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 4,
++                    resource: self.reproject.as_entire_binding(),
++                },
++            ],
++        });
++        let attachments = [Some(wgpu::RenderPassColorAttachment {
++            view: &self.output,
++            resolve_target: None,
++            depth_slice: None,
++            ops: wgpu::Operations {
++                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
++                store: wgpu::StoreOp::Store,
++            },
++        })];
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("Starling frame generation"),
++            color_attachments: &attachments,
++            ..Default::default()
++        });
++        pass.set_pipeline(&self.pipeline);
++        pass.set_bind_group(0, &group, &[]);
++        pass.draw(0..3, 0..1);
++        drop(pass);
++        encoder.copy_texture_to_texture(
++            self.world.as_image_copy(),
++            self.history.as_image_copy(),
++            self.world.size(),
++        );
 +    }
 +}
 --- a/crates/sunrise-client-render/src/gfx/frame_gen.rs
@@ -149,7 +331,19 @@
      /// The present thread failed to show a frame (or died): until the renderer has
      /// acquired a frame itself, the normal path runs and handles the surface.
      pub paused: bool,
-@@ -117,6 +120,7 @@
+@@ -87,8 +90,9 @@
+ struct Gpu {
+     size: [u32; 2],
+     format: wgpu::TextureFormat,
+-    flow: optical_flow::OpticalFlow,
+-    interpolation: interpolation::Interpolation,
++    fsr: Option<(optical_flow::OpticalFlow, interpolation::Interpolation)>,
++    /// Starling: phones make the frame with one render pass instead.
++    simple: Option<starling::Simple>,
+     /// This frame's world at the screen's size, and bindings that copy it or the
+     /// interpolation's output (`Post::finish_with`).
+     world: wgpu::TextureView,
+@@ -117,6 +121,7 @@
      pub fn new() -> Self {
          Self {
              on: false,
@@ -157,7 +351,17 @@
              paused: false,
              refused: false,
              gpu: None,
-@@ -242,6 +246,7 @@
+@@ -204,6 +209,9 @@
+         spans: &[(u32, u64)],
+         camera: DVec3,
+     ) {
++        if starling::SIMPLE {
++            return;
++        }
+         self.motion
+             .get_or_insert_with(|| motion::ObjectMotion::new(device, Some(atlas.clone()), false))
+             .track(entities, spans, camera);
+@@ -242,6 +250,7 @@
              let generated = self.offscreen_generated.clone().expect("made above");
              return Some((real, generated));
          };
@@ -165,7 +369,96 @@
          if self.presenter.as_ref().is_some_and(|p| p.config != *config) {
              self.presenter = None;
          }
-@@ -410,6 +415,9 @@
+@@ -276,7 +285,7 @@
+             .as_ref()
+             .is_none_or(|g| g.size != size || g.format != format)
+         {
+-            let world = device
++            let texture = device
+                 .create_texture(&wgpu::TextureDescriptor {
+                     label: Some("Frame generation world"),
+                     size: wgpu::Extent3d {
+@@ -288,21 +297,30 @@
+                     sample_count: 1,
+                     dimension: wgpu::TextureDimension::D2,
+                     format,
+-                    // COPY_SRC: the interpolation keeps it as the previous frame.
++                    // COPY_SRC: kept as the previous frame.
+                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                         | wgpu::TextureUsages::TEXTURE_BINDING
+                         | wgpu::TextureUsages::COPY_SRC,
+                     view_formats: &[],
+-                })
+-                .create_view(&Default::default());
+-            let interpolation = interpolation::Interpolation::new(device, size);
++                });
++            let world = texture.create_view(&Default::default());
++            let (fsr, simple, output_group) = if starling::SIMPLE {
++                let simple = starling::Simple::new(device, &texture);
++                let group = post.bind(device, simple.output());
++                (None, Some(simple), group)
++            } else {
++                let interpolation = interpolation::Interpolation::new(device, size);
++                let group = post.bind(device, interpolation.output());
++                let flow = optical_flow::OpticalFlow::new(device, size);
++                (Some((flow, interpolation)), None, group)
++            };
+             self.gpu = Some(Gpu {
+                 size,
+                 format,
+-                flow: optical_flow::OpticalFlow::new(device, size),
+                 world_group: post.bind(device, &world),
+-                output_group: post.bind(device, interpolation.output()),
+-                interpolation,
++                output_group,
++                fsr,
++                simple,
+                 world,
+                 reset: true,
+             });
+@@ -345,6 +363,18 @@
+         let gpu = self.gpu.as_mut().expect("world() ran this frame");
+         let reset = gpu.reset || camera.reproject.is_none();
+         let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
++        if let Some(simple) = &gpu.simple {
++            simple.draw(device, queue, encoder, &camera.depth, reproject);
++            gpu.reset = false;
++            let group = if reset {
++                &gpu.world_group
++            } else {
++                &gpu.output_group
++            };
++            post.finish_with(encoder, generated, group, None);
++            return !reset;
++        }
++        let (flow, interpolation) = gpu.fsr.as_mut().expect("FSR where not simple");
+         let motion = self
+             .motion
+             .as_mut()
+@@ -358,9 +388,8 @@
+             reproject * camera.view_proj,
+         );
+         let object_motion = motion.draw(device, encoder, &camera.depth);
+-        gpu.flow
+-            .dispatch(device, queue, encoder, &gpu.world, peak, reset);
+-        gpu.interpolation.dispatch(
++        flow.dispatch(device, queue, encoder, &gpu.world, peak, reset);
++        interpolation.dispatch(
+             device,
+             queue,
+             encoder,
+@@ -375,8 +404,8 @@
+                 far: camera.far,
+                 fov_y: camera.fov_y,
+                 reset,
+-                flow_vectors: gpu.flow.vectors(),
+-                scene_change: gpu.flow.scene_change(),
++                flow_vectors: flow.vectors(),
++                scene_change: flow.scene_change(),
+             },
+         );
+         gpu.reset = false;
+@@ -410,6 +439,9 @@
          }
          self.last = Some(now);
          self.real += 1;
